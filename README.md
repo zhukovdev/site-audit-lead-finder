@@ -38,12 +38,15 @@ npm run dev
 ## Структура
 
 ```
-server/index.ts      API и поток событий
-server/importer.ts   импорт и классификация
-server/auditor.ts    очередь и проверки Playwright
-server/db.ts         SQLite
+server/index.ts      API, авторизация по токену и поток событий SSE
+server/importer.ts   импорт, дедупликация и классификация
+server/auditor.ts    очередь и проверки Playwright с перехватом запросов
+server/url-guard.ts  защита от SSRF, приватных подсетей и DNS-rebinding
+server/csv.ts        экспорт CSV с защитой от инъекции формул
+server/db.ts         SQLite (WAL) и индексы
 shared/types.ts      типы клиента и сервера
 src/                 интерфейс на React
+tests/               автотесты импорта, дедупликации, SSRF и CSV
 ```
 
 ## API
@@ -59,10 +62,11 @@ src/                 интерфейс на React
 
 ## Стек
 
-React 18, TypeScript, Vite, Tailwind CSS, Node.js, Express, SQLite (`better-sqlite3`), Playwright.
+React 18, TypeScript, Vite, Tailwind CSS, Node.js, Express, SQLite (`better-sqlite3`), Playwright, Vitest.
 
-## Ограничения
+## Безопасность и ограничения
 
-- Нет авторизации: инструмент рассчитан на локальный запуск.
-- Нет тестов.
+- По умолчанию сервер слушает только `127.0.0.1` со строгим списком CORS-источников; при удалённом доступе можно включить проверку Bearer-токена через `API_TOKEN`.
+- Перед открытием URL в Playwright и на каждом сетевом переходе/редиректе блокируются не-HTTP(S) схемы, локальные хосты, приватные IPv4/IPv6-подсети и cloud metadata (`169.254.169.254`). Потоковое медиа (`video`/`audio`) отсекается для ускорения аудита.
+- Выгрузка CSV экранирует опасные префиксы формул (`=`, `@`, `+`, `-`), сохраняя при этом телефонные номера вида `+7 (...)`.
 - Автоматическая проверка сайтов и сбор контактов подпадают под правила обработки персональных данных и условия использования сайтов. Соблюдайте их в своей стране.

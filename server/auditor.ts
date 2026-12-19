@@ -9,6 +9,7 @@ import {
   setLeadAuditStatus,
   updateLeadAuditResult,
 } from './db.ts';
+import { isPublicHostname, validateExternalAuditUrl } from './url-guard.ts';
 
 const CONCURRENCY = 4;
 const SITE_TIMEOUT_MS = 15_000;
@@ -279,8 +280,10 @@ async function inspectDom(page: Page): Promise<DomInspectionResult> {
   }, currentYear);
 }
 
+const HEAVY_MEDIA_EXT_RE = /\.(?:mp4|webm|ogg|ogv|mov|avi|mkv|mp3|wav|flac)(?:[?#]|$)/i;
+
 async function createMobileContext(browser: Browser, ignoreHTTPSErrors: boolean): Promise<BrowserContext> {
-  return browser.newContext({
+  const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 1,
     isMobile: true,
@@ -289,6 +292,46 @@ async function createMobileContext(browser: Browser, ignoreHTTPSErrors: boolean)
     locale: 'ru-RU',
     ignoreHTTPSErrors,
   });
+
+  // SSRF redirect/subresource defense + media stream abort for audit speed
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    const rawUrl = req.url();
+
+    if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
+      await route.continue();
+      return;
+    }
+
+    const resourceType = req.resourceType();
+    if (resourceType === 'media' || HEAVY_MEDIA_EXT_RE.test(rawUrl)) {
+      await route.abort('aborted');
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      await route.abort('blockedbyclient');
+      return;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      await route.abort('blockedbyclient');
+      return;
+    }
+
+    const safe = await isPublicHostname(parsed.hostname);
+    if (!safe) {
+      await route.abort('blockedbyclient');
+      return;
+    }
+
+    await route.continue();
+  });
+
+  return context;
 }
 
 async function auditSingleLead(browser: Browser, lead: Lead): Promise<void> {
@@ -297,8 +340,11 @@ async function auditSingleLead(browser: Browser, lead: Lead): Promise<void> {
   setLeadAuditStatus(lead.id, 'running');
   emitProgress();
 
-  const targetUrl = lead.website ? normalizeTargetUrl(lead.website) : null;
-  if (!targetUrl) {
+  const urlValidation = lead.website
+    ? await validateExternalAuditUrl(lead.website)
+    : { ok: false as const, reason: 'URL сайта отсутствует' };
+
+  if (!urlValidation.ok) {
     updateLeadAuditResult(lead.id, {
       auditStatus: 'error',
       auditedAt: new Date().toISOString(),
@@ -309,7 +355,7 @@ async function auditSingleLead(browser: Browser, lead: Lead): Promise<void> {
       sslValid: null,
       sslError: null,
       siteDown: true,
-      auditError: 'URL сайта отсутствует',
+      auditError: urlValidation.reason,
       hasViewport: null,
       hasHorizontalOverflow: null,
       scrollWidth: null,
@@ -332,6 +378,8 @@ async function auditSingleLead(browser: Browser, lead: Lead): Promise<void> {
     emitProgress();
     return;
   }
+
+  const targetUrl = urlValidation.url;
 
   let httpStatus: number | null = null;
   let finalUrl: string | null = null;

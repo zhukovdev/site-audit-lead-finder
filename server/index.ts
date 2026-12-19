@@ -1,6 +1,8 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import multer from 'multer';
+import { sanitizeAndEscapeCsvCell } from './csv.ts';
 import {
   CRM_STATUS_LABELS,
   CRM_STATUS_ORDER,
@@ -33,9 +35,72 @@ import {
 import { classifyLead, importSerperFiles } from './importer.ts';
 
 const PORT = Number(process.env.PORT) || 3001;
+const HOST = process.env.HOST?.trim() || '127.0.0.1';
+
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:4173',
+  'http://127.0.0.1:4173',
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+]);
+
+for (const extra of (process.env.ALLOWED_ORIGINS ?? '').split(',')) {
+  const trimmed = extra.trim();
+  if (trimmed) DEFAULT_ALLOWED_ORIGINS.add(trimmed);
+}
+
+function verifyBearerToken(headerValue: string | undefined, expected: string): boolean {
+  if (!headerValue) return false;
+  const candidate = headerValue.startsWith('Bearer ')
+    ? headerValue.slice('Bearer '.length).trim()
+    : headerValue.trim();
+  if (!candidate) return false;
+  const a = createHash('sha256').update(candidate, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
 
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  next();
+});
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || DEFAULT_ALLOWED_ORIGINS.has(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+  })
+);
+
+// Optional API token guard when API_TOKEN is configured in environment
+app.use('/api', (req, res, next) => {
+  const requiredToken = process.env.API_TOKEN?.trim();
+  if (!requiredToken || req.path === '/health') {
+    next();
+    return;
+  }
+  const provided =
+    req.header('authorization') ?? req.header('x-api-token') ?? undefined;
+  if (!verifyBearerToken(provided, requiredToken)) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '5mb' }));
 app.use('/screenshots', express.static(SCREENSHOTS_DIR));
 
@@ -287,14 +352,6 @@ app.get('/api/audit/stream', (req, res) => {
   });
 });
 
-function escapeCsvCell(value: unknown): string {
-  const str = value === null || value === undefined ? '' : String(value);
-  if (/[",\r\n;]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
 app.get('/api/export.csv', (req, res) => {
   const filters = parseLeadFilters(req.query);
   const leads = getLeads(filters);
@@ -332,7 +389,7 @@ app.get('/api/export.csv', (req, res) => {
     'Заметки',
   ];
 
-  const lines: string[] = [headers.map(escapeCsvCell).join(',')];
+  const lines: string[] = [headers.map(sanitizeAndEscapeCsvCell).join(',')];
 
   for (const lead of leads) {
     const problemsText = lead.issueTags.map((t) => ISSUE_TAG_LABELS[t] || t).join('; ');
@@ -373,7 +430,7 @@ app.get('/api/export.csv', (req, res) => {
       CRM_STATUS_LABELS[lead.crmStatus] || lead.crmStatus,
       lead.notes,
     ];
-    lines.push(row.map(escapeCsvCell).join(','));
+    lines.push(row.map(sanitizeAndEscapeCsvCell).join(','));
   }
 
   const csvBody = `\uFEFF${lines.join('\r\n')}`;
@@ -382,6 +439,23 @@ app.get('/api/export.csv', (req, res) => {
   res.send(csvBody);
 });
 
-app.listen(PORT, () => {
-  console.log(`[AutoLead Auditor API] listening on http://localhost:${PORT}`);
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      res.status(status).json({ error: `Ошибка загрузки файлов: ${err.message}` });
+      return;
+    }
+    console.error('[AutoLead:UnhandledError]', err);
+    res.status(500).json({ error: 'Внутренняя ошибка сервера' });
+  }
+);
+
+app.listen(PORT, HOST, () => {
+  console.log(`[AutoLead Auditor API] listening on http://${HOST}:${PORT}`);
 });

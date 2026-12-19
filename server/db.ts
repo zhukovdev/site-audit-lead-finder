@@ -16,10 +16,19 @@ import type {
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const SCREENSHOTS_DIR = path.join(DATA_DIR, 'screenshots');
 
+const dbPath = process.env.AUTOLEAD_DB_PATH?.trim() || path.join(DATA_DIR, 'autolead.db');
+if (dbPath !== ':memory:') {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+}
 fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
 
-export const db = new Database(path.join(DATA_DIR, 'autolead.db'));
-db.pragma('journal_mode = WAL');
+export const db = new Database(dbPath);
+if (dbPath !== ':memory:') {
+  db.pragma('journal_mode = WAL');
+}
+db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('temp_store = MEMORY');
 db.pragma('foreign_keys = ON');
 
 // Register Cyrillic-aware lowercase function for case-insensitive SQLite search
@@ -87,6 +96,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(lead_score);
   CREATE INDEX IF NOT EXISTS idx_leads_audit_status ON leads(audit_status);
   CREATE INDEX IF NOT EXISTS idx_leads_crm_status ON leads(crm_status);
+  CREATE INDEX IF NOT EXISTS idx_leads_bucket_score ON leads(bucket, lead_score DESC);
 `);
 
 // Crash recovery: reset any rows left in 'running' state back to 'pending'
